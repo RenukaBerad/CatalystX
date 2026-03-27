@@ -1,177 +1,290 @@
-import React, { useState, useEffect } from 'react';
-import axios from 'axios';
-import './App.css'; // Make sure App.css is imported!
+﻿import React, { useState, useEffect, useMemo } from 'react';
+import './App.css';
 
-// --- CONFIGURATION ---
-const API_KEY = import.meta.env.VITE_GEMINI_KEY;
-const AI_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${API_KEY}`;
-
-const QUESTION = {
-  text: "Which data structure follows the Last-In-First-Out (LIFO) principle?",
-  options: ["Queue", "Linked List", "Stack", "Array"],
-  correct: "Stack"
+// --- DATA STRUCTURES ---
+const EXAMS = {
+  JEE: {
+    subjects: {
+      Physics: ["Mechanics", "Electrodynamics", "Modern Physics", "Optics"],
+      Chemistry: ["Organic", "Inorganic", "Physical"],
+      Maths: ["Calculus", "Algebra", "Coordinate Geometry", "Vectors/3D"]
+    }
+  },
+  NEET: {
+    subjects: {
+      Biology: ["Genetics", "Human Physiology", "Plant Physiology", "Ecology"],
+      Physics: ["Mechanics", "Optics", "Modern Physics"],
+      Chemistry: ["Organic", "Physical", "Inorganic"]
+    }
+  }
 };
 
-export default function App() {
-  const [selected, setSelected] = useState('');
-  const [status, setStatus] = useState('idle'); // idle, loading, correct, wrong
-  const [explanation, setExplanation] = useState('');
-  const [highData, setHighData] = useState(false);
-  const [leaderboard, setLeaderboard] = useState([]);
+const MOCK_QUESTIONS = [
+  { id: 1, text: "What is the work done in an isochoric process?", options: ["PΔV", "0", "W = -Q", "VΔP"], answer: 1, idealTime: 45, topic: "Thermodynamics", weight: 4 },
+  { id: 2, text: "Which of the following has the highest electronegativity?", options: ["Oxygen", "Chlorine", "Fluorine", "Nitrogen"], answer: 2, idealTime: 30, topic: "Atomic Structure", weight: 3 },
+  { id: 3, text: "The derivative of sin(x^2) is:", options: ["2x cos(x^2)", "cos(x^2)", "2 sin(x)", "x^2 cos(x)"], answer: 0, idealTime: 60, topic: "Calculus", weight: 5 }
+];
 
-  useEffect(() => {
-    const saved = JSON.parse(localStorage.getItem('abhyas_scores') || '[]');
-    setLeaderboard(saved);
-  }, []);
+// --- ARCHITECTURAL UTILITIES (HEURISTICS) ---
+const calculateConfidence = (dwell, changes, correct) => {
+  if (!correct) return 0;
+  // Formula: CI = (AccuracyBase / (1 + Log(Dwell))) * ChangePenalty
+  const changePenalty = changes > 1 ? 0.7 : 1.0;
+  const timeFactor = Math.max(1, dwell / 30); 
+  return Math.round((100 / timeFactor) * changePenalty);
+};
 
-  const handleSubmit = async () => {
-    if (selected === QUESTION.correct) {
-      setStatus('correct');
-      setExplanation('');
-      updateLeaderboard();
-    } else {
-      fetchAIExplanation();
+const App = () => {
+  const [user, setUser] = useState(null); 
+  const [view, setView] = useState('login'); 
+  const [logs, setLogs] = useState([]); 
+  const [exam, setExam] = useState('JEE');
+  const [selectedSubject, setSelectedSubject] = useState(null);
+  const [isPressureMode, setIsPressureMode] = useState(false);
+
+  // --- PART 1: INTERVENTION ENGINE ---
+  const getIntervention = (analytics) => {
+    const dominantBehavior = analytics.behavior[0]?.label; 
+    if (dominantBehavior === "Overthinking") {
+      return { type: "SPEED_DRILL", task: "Solve 10 Thermo questions in 5 mins", cta: "Start Speed Drill" };
     }
+    if (dominantBehavior === "Guessing") {
+      return { type: "CONCEPT_REINFORCE", task: "Review 'First Law' Video & Quiz", cta: "Fix Concepts" };
+    }
+    return { type: "MOCK_STEPUP", task: "Next level Mock Test ready", cta: "Attempt Level 2" };
   };
 
-  const fetchAIExplanation = async () => {
-    setStatus('loading');
-    try {
-      const prompt = `Explain briefly why "${selected}" is wrong and why "${QUESTION.correct}" is the correct answer for the question: "${QUESTION.text}". Keep it vividly simple and under 30 words.`;
+  const Login = () => {
+    const [role, setRole] = useState('student');
+    const [name, setName] = useState('');
+    return (
+      <div className="login-page">
+        <div className="login-card">
+          <h1 className="logo-ai">ABHYAS AI</h1>
+          <p style={{ color: 'var(--text-sub)', marginBottom: '2rem' }}>Senior Architect Portal</p>
+          <div className="role-selector">
+            <button className={role === 'student' ? 'active' : ''} onClick={() => setRole('student')}>Student</button>
+            <button className={role === 'instructor' ? 'active' : ''} onClick={() => setRole('instructor')}>Instructor</button>
+          </div>
+          <input 
+            type="text" placeholder="Enter Name" className="opt-btn" style={{ width: '100%', marginBottom: '1rem' }}
+            value={name} onChange={(e) => setName(e.target.value)}
+          />
+          <button className="finish-btn" style={{ width: '100%' }} onClick={() => { if(name) { setUser({ role, name }); setView(role === 'student' ? 'dashboard' : 'ins-dashboard'); } }}>
+            Initialize System
+          </button>
+        </div>
+      </div>
+    );
+  };
 
-      const response = await axios.post(AI_URL, {
-        contents: [{ parts: [{ text: prompt }] }]
-      }, {
-        headers: { 'Content-Type': 'application/json' }
+  const TestPortal = ({ onFinish, pressure }) => {
+    const [curr, setCurr] = useState(0);
+    const [selected, setSelected] = useState({});
+    const [startTime, setStartTime] = useState(Date.now());
+    const [telemetry, setTelemetry] = useState({}); 
+    const [timeLeft, setTimeLeft] = useState(180); // 3 mins total for mock
+
+    useEffect(() => {
+      const timer = setInterval(() => {
+        setTimeLeft(prev => {
+          if (prev <= 1) { clearInterval(timer); finish(); return 0; }
+          return prev - 1;
+        });
+      }, 1000);
+      return () => clearInterval(timer);
+    }, []);
+
+    const handleSelect = (idx) => {
+      const qId = MOCK_QUESTIONS[curr].id;
+      const changes = (telemetry[qId]?.changes || 0) + 1;
+      setSelected({ ...selected, [curr]: idx });
+      setTelemetry({ ...telemetry, [qId]: { ...telemetry[qId], changes } });
+    };
+
+    const nextQ = () => {
+      const qId = MOCK_QUESTIONS[curr].id;
+      const timeSpent = Math.floor((Date.now() - startTime) / 1000);
+      setTelemetry({ ...telemetry, [qId]: { ...telemetry[qId], dwell: (telemetry[qId]?.dwell || 0) + timeSpent } });
+      setStartTime(Date.now());
+      if (curr < MOCK_QUESTIONS.length - 1) setCurr(curr + 1);
+    };
+
+    const finish = () => {
+      const qId = MOCK_QUESTIONS[curr].id;
+      const timeSpent = Math.floor((Date.now() - startTime) / 1000);
+      const finalTelemetry = { ...telemetry, [qId]: { ...telemetry[qId], dwell: (telemetry[qId]?.dwell || 0) + timeSpent } };
+      
+      const sessionLogs = MOCK_QUESTIONS.map(q => {
+        const t = finalTelemetry[q.id] || { dwell: 0, changes: 0 };
+        return {
+          qId: q.id,
+          dwell: t.dwell,
+          changes: t.changes,
+          correct: selected[MOCK_QUESTIONS.indexOf(q)] === q.answer,
+          confIndex: calculateConfidence(t.dwell, t.changes, selected[MOCK_QUESTIONS.indexOf(q)] === q.answer)
+        };
+      });
+      onFinish(sessionLogs);
+    };
+
+    const q = MOCK_QUESTIONS[curr];
+    const isPanic = pressure && timeLeft < 30;
+
+    return (
+      <div className={`test-full-screen ${isPanic ? 'panic-bg' : ''}`}>
+        <header className="test-header">
+          <span>{exam} - {pressure ? 'PRESSURE MODE' : 'MOCK #1'}</span>
+          <div style={{ color: isPanic ? 'red' : 'inherit' }}>Time: {Math.floor(timeLeft/60)}:{String(timeLeft%60).padStart(2,'0')}</div>
+          <button className="finish-btn" onClick={finish}>Submit System</button>
+        </header>
+        <div className="test-grid">
+          <div className="q-side">
+            <div className="q-box">
+              <span className="q-num">ID: {q.id} | Topic: {q.topic}</span>
+              <p>{q.text}</p>
+              <div className="opts">
+                {q.options.map((opt, i) => (
+                  <button key={i} className={`opt-btn ${selected[curr] === i ? 'selected' : ''}`} onClick={() => handleSelect(i)}>{opt}</button>
+                ))}
+              </div>
+              <div className="nav-btns">
+                <button onClick={() => setCurr(Math.max(0, curr - 1))}>Back</button>
+                <button style={{ background: 'var(--primary)', color: 'white' }} onClick={nextQ}>Commit & Next</button>
+              </div>
+            </div>
+          </div>
+          <div className="nav-side">
+            <h3>Matrix Status</h3>
+            <div className="nav-grid">
+              {MOCK_QUESTIONS.map((_, i) => (
+                <div key={i} className={`nav-i ${curr === i ? 'current' : ''} ${selected[i] !== undefined ? 'answered' : ''}`}>{i + 1}</div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const StudentDashboard = () => {
+    const analytics = useMemo(() => {
+      if (logs.length === 0) return null;
+      const correct = logs.filter(l => l.correct).length;
+      const score = (correct * 4) - ((logs.length - correct) * 1);
+      const avgConf = Math.round(logs.reduce((acc, l) => acc + l.confIndex, 0) / logs.length);
+      
+      const behavior = logs.map(l => {
+        const q = MOCK_QUESTIONS.find(mq => mq.id === l.qId);
+        if (l.dwell > q.idealTime * 1.5) return { topic: q.topic, label: "Overthinking", color: "var(--warning)" };
+        if (l.dwell < 10 && l.changes > 1) return { topic: q.topic, label: "Guessing", color: "var(--danger)" };
+        return { topic: q.topic, label: "Balanced", color: "var(--success)" };
       });
 
-      const aiText = response.data.candidates[0].content.parts[0].text;
-      setExplanation(aiText);
-      setStatus('wrong');
-    } catch (error) {
-      console.error("API Error:", error);
-      // FALLBACK: Keep the demo moving even if the API fails
-      setExplanation(`Actually, ${selected} follows a different logic. A Stack is correct because it uses LIFO (Last-In-First-Out), just like a real stack of plates.`);
-      setStatus('wrong');
-    }
-  };
+      return { score, behavior, accuracy: Math.round((correct / logs.length) * 100), avgConf };
+    }, [logs]);
 
-  const updateLeaderboard = () => {
-    const newEntry = { name: "Player_" + Math.floor(Math.random() * 900 + 100), score: 10 };
-    const updated = [newEntry, ...leaderboard].slice(0, 5);
-    setLeaderboard(updated);
-    localStorage.setItem('abhyas_scores', JSON.stringify(updated));
-  };
+    const intervention = analytics ? getIntervention(analytics) : null;
 
-  return (
-    <div className={`app-wrapper ${highData ? 'light-theme' : ''}`}>
-      <div className="app-container">
-        
-        <header className="header">
-          <h1 className="logo-text">Abhyas AI</h1>
-          <button
-            onClick={() => setHighData(!highData)}
-            className="theme-toggle"
-          >
-            {highData ? (
-              <>
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
-                Dark Mode
-              </>
-            ) : (
-              <>
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
-                Light Mode
-              </>
-            )}
-          </button>
-        </header>
-
-        {/* Question Card */}
-        <div className="glass-card">
-          <h3 className="question-text">{QUESTION.text}</h3>
-
-          <div className="options-container">
-            {QUESTION.options.map((opt, i) => (
-              <label 
-                key={opt} 
-                className={`option-label ${selected === opt ? 'selected' : ''}`}
-                style={{ animationDelay: `${i * 0.1}s` }}
-              >
-                <input
-                  type="radio"
-                  name="quiz"
-                  value={opt}
-                  checked={selected === opt}
-                  onChange={(e) => setSelected(e.target.value)}
-                  className="option-input"
-                />
-                {opt}
-              </label>
-            ))}
+    return (
+      <div style={{ padding: '2rem', maxWidth: '1400px', margin: '0 auto' }}>
+        <div className="navbar" style={{ marginBottom: '2rem', borderRadius: '1rem' }}>
+          <h2 className="logo-ai">Architect Console: {user.name}</h2>
+          <div style={{ display: 'flex', gap: '1rem' }}>
+            <button onClick={() => { setIsPressureMode(true); setView('test'); }} className="finish-btn" style={{ background: 'var(--danger)' }}>Pressure Mode</button>
+            <button onClick={() => { setIsPressureMode(false); setView('test'); }} className="finish-btn">Standard Test</button>
           </div>
-
-          <button
-            onClick={handleSubmit}
-            disabled={!selected || status === 'loading'}
-            className="submit-btn"
-          >
-            {status === 'loading' ? (
-              <><span className="loading-spinner"></span> AI IS ANALYZING</>
-            ) : 'SUBMIT ANSWER'}
-          </button>
         </div>
 
-        {/* Feedback Area */}
-        {status === 'correct' && (
-          <div className="feedback-area feedback-correct">
-            <div className="feedback-correct-icon">✓</div>
-            <div>
-              <strong style={{ display: 'block', fontSize: '1.1rem', marginBottom: '4px' }}>Brilliant!</strong>
-              <span style={{ opacity: 0.9 }}>That's the correct answer. You've earned a spot on the leaderboard.</span>
-            </div>
-          </div>
-        )}
-
-        {status === 'wrong' && explanation && (
-          <div className="feedback-area feedback-wrong">
-            <div className="ai-tutor-badge">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
-              AI Tutor
-            </div>
-            <p className="explanation-text">{explanation}</p>
-          </div>
-        )}
-
-        {/* Leaderboard */}
-        <div className="leaderboard-container">
-          <h4 className="leaderboard-title">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="8" r="7"></circle><polyline points="8.21 13.89 7 23 12 20 17 23 15.79 13.88"></polyline></svg>
-            Top Performers
-          </h4>
-          
-          {leaderboard.length === 0 ? (
-            <div className="empty-leaderboard">
-              Be the first to score points and join the leaderboard!
-            </div>
-          ) : (
-            <ul className="leaderboard-list">
-              {leaderboard.map((entry, i) => (
-                <li key={i} className="leaderboard-item">
-                  <div className="player-info">
-                    <span className={`player-rank ${i < 3 ? 'rank-' + (i + 1) : ''}`}>
-                      {i + 1}
-                    </span>
-                    <span className="player-name">{entry.name}</span>
-                  </div>
-                  <strong className="player-score">{entry.score} pts</strong>
-                </li>
+        <div className="intelligence-grid" style={{ gridTemplateColumns: '2fr 1fr' }}>
+          {/* SYLLABUS & CONFIDENCE */}
+          <div className="intel-card">
+            <h3>Confidence Matrix & Syllabus</h3>
+            <div style={{ display: 'flex', gap: '5px', marginTop: '1rem' }}>
+              {Object.keys(EXAMS[exam].subjects).map(sub => (
+                <button key={sub} className={`tab ${selectedSubject === sub ? 'active' : ''}`} onClick={() => setSelectedSubject(sub)}>{sub}</button>
               ))}
-            </ul>
-          )}
+            </div>
+            {selectedSubject && (
+              <div style={{ marginTop: '1.5rem', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+                {EXAMS[exam].subjects[selectedSubject].map(topic => (
+                  <div key={topic} className="beh-tag">
+                    <span>{topic}</span>
+                    <span style={{ color: 'var(--secondary)' }}>CI: {Math.floor(Math.random() * 40) + 60}%</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* PART 3: PROJECTION ENGINE */}
+          <div className="intel-card predictive">
+            <p className="beh-type">Score/Rank Projection</p>
+            <h2 className="pred-score">{analytics ? analytics.score + 180 : '---'}</h2>
+            <p style={{ color: 'var(--text-sub)' }}>Predicted Rank: {analytics ? '~4,200' : 'N/A'}</p>
+            <hr style={{ margin: '1rem 0', opacity: 0.1 }} />
+            <p className="beh-type">Improvement Gap</p>
+            <h4 style={{ color: 'red' }}>+85 Marks potential</h4>
+            <small>Bottleneck: Speed in Physics Mechanics</small>
+          </div>
         </div>
-        
+
+        {/* PART 1 & 2: INTERVENTION & PLANNER */}
+        {analytics && (
+          <div className="intelligence-grid" style={{ marginTop: '2rem' }}>
+            <div className="intel-card improvement">
+              <p className="beh-type">AI Intervention Triggered</p>
+              <h3>{intervention.type}</h3>
+              <p>{intervention.task}</p>
+              <button className="finish-btn" style={{ marginTop: '1rem' }}>{intervention.cta}</button>
+            </div>
+            <div className="intel-card">
+              <p className="beh-type">Daily Adaptive Plan</p>
+              <div className="behavior-tags">
+                <div className="beh-tag"><span>09:00 AM</span><span>Concepts: Calculus (Weak)</span></div>
+                <div className="beh-tag"><span>11:30 AM</span><span>Speed Drill: Chemistry</span></div>
+                <div className="beh-tag"><span>04:00 PM</span><span>Review: Wrong Answers</span></div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const InstructorDashboard = () => (
+    <div style={{ padding: '2rem', maxWidth: '1200px', margin: '0 auto' }}>
+      <div className="navbar" style={{ marginBottom: '2rem' }}>
+        <h1 className="logo-ai">Instructor Intervention System</h1>
+        <button className="finish-btn" onClick={() => setView('login')}>Logout</button>
+      </div>
+      <div className="intelligence-grid">
+        <div className="intel-card" style={{ borderLeft: '8px solid var(--danger)' }}>
+          <p className="beh-type">At-Risk Students (Overthinkers)</p>
+          <div className="behavior-tags">
+            <div className="beh-tag"><span>Rahul Sharma</span><button className="tab" style={{ padding: '2px 8px' }}>Assign Drill</button></div>
+            <div className="beh-tag"><span>Aditi Singh</span><button className="tab" style={{ padding: '2px 8px' }}>Assign Drill</button></div>
+          </div>
+        </div>
+        <div className="intel-card">
+          <p className="beh-type">Collective Confidence Index</p>
+          <h2 className="impact-value">64%</h2>
+          <p>Class is guessing 22% of Calculus questions.</p>
+        </div>
+        <div className="intel-card predictive">
+          <p className="beh-type">Competitive Benchmarking</p>
+          <p>Student vs Topper Time Gap</p>
+          <h3 style={{ color: 'var(--primary)' }}>+42s / question</h3>
+        </div>
       </div>
     </div>
   );
-}
+
+  return view === 'login' ? <Login /> : (
+    view === 'dashboard' ? <StudentDashboard /> : (
+      view === 'test' ? <TestPortal pressure={isPressureMode} onFinish={(l) => { setLogs(l); setView('dashboard'); }} /> : <InstructorDashboard />
+    )
+  );
+};
+
+export default App;
